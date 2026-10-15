@@ -1,13 +1,16 @@
 import json
 from datetime import datetime, timezone
 from typing import Dict
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from oqtopus_cloud.common.models.device import (
     Device,
 )
+from oqtopus_cloud.common.models.device_info_history import DeviceInfoHistory
 from oqtopus_cloud.common.storages.storage_utils import (
+    get_device_info_history_key,
     get_device_info_key,
 )
 from oqtopus_cloud.provider.lambda_function import app
@@ -26,7 +29,10 @@ from oqtopus_cloud.provider.schemas.devices import (
     UpdateDeviceResponse,
 )
 from oqtopus_cloud.provider.schemas.devices import Status as DeviceStatus
-from oqtopus_cloud.provider.schemas.errors import BadRequestResponse
+from oqtopus_cloud.provider.schemas.errors import (
+    BadRequestResponse,
+    ConflictErrorResponse,
+)
 
 utc = ZoneInfo("UTC")
 client = TestClient(app)
@@ -44,6 +50,14 @@ def _get_calibration_dict() -> Dict:
         "gateDuration": {"sx": {"0": 29.3, "1": 50.9, "2": 45.4}},
     }
     return calib_dict
+
+
+def _get_device_info_dict() -> Dict:
+    return {
+        "device_id": "SC",
+        "qubits": [{"id": 0}, {"id": 1}],
+        "couplings": [{"control": 0, "target": 1}],
+    }
 
 
 def _get_model_sim():
@@ -196,6 +210,41 @@ def test_update_device_calibration_with_uploaded_device_info(test_db, test_stora
     assert actual == DeviceDataUpdateResponse(message="Device's data updated")
     assert test_storage.does_exist(key=device_info_key)
     assert test_db.get(Device, "SC").calibrated_at == request.calibrated_at
+
+
+def test_update_device_calibration_creates_history(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    device_info = json.dumps(_get_device_info_dict()).encode()
+    test_storage.put(key=get_device_info_key("SC"), data=device_info)
+
+    actual = update_device_calibration(
+        "SC", DeviceInfoUpdate(calibrated_at=calibrated_at), test_db, test_storage
+    )
+
+    history = test_db.query(DeviceInfoHistory).filter_by(device_id="SC").one()
+    assert actual == DeviceDataUpdateResponse(message="Device's data updated")
+    assert UUID(history.history_id).version == 7
+    assert history.n_qubits == 2
+    assert history.n_couplings == 1
+    assert test_storage.get(key=get_device_info_history_key(history.history_id)) == device_info
+
+
+def test_update_device_calibration_rejects_duplicate_history(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    test_storage.put(
+        key=get_device_info_key("SC"), data=json.dumps(_get_device_info_dict()).encode()
+    )
+
+    request = DeviceInfoUpdate(calibrated_at=calibrated_at)
+    update_device_calibration("SC", request, test_db, test_storage)
+    actual = update_device_calibration("SC", request, test_db, test_storage)
+
+    assert isinstance(actual, ConflictErrorResponse)
+    assert actual.status_code == 409
 
 
 def test_update_device_calibration_requires_device_info(test_db, test_storage):
