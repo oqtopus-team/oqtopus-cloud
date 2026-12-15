@@ -1,0 +1,24 @@
+# Keeps the SeaweedFS data in a host directory instead of the named volume of compose.yaml.
+# Add it to every docker compose command of this project, most simply through COMPOSE_FILE
+# (in the environment or in backend/.env), which `make` and oqtopus-cloud-infra also honor:
+#
+#   COMPOSE_FILE=compose.yaml:compose.seaweedfs-host-dir.yaml
+#
+# The directory is STORAGE_SEAWEEDFS_DATA_DIR (default ./data/seaweedfs, relative to
+# backend/). Create it as the host user before the first start (`make seaweedfs-data-dir`).
+# See "Local SeaweedFS" in README.md.
+services:
+  seaweedfs:
+    # Run as the host user so that the files in the directory are owned by that user. This
+    # also skips the entrypoint's `chown -R seaweed:seaweed /data`, which runs only as root
+    # and would otherwise change the owner of the host directory.
+    user: "${LOCAL_UID:?set LOCAL_UID to the host user's UID (id -u)}:${LOCAL_GID:?set LOCAL_GID to the host user's GID (id -g)}"
+    volumes:
+      # Replaces the named volume of compose.yaml (volumes are merged by their target).
+      # create_host_path: false makes a missing directory an error, instead of Docker
+      # creating it owned by root, where LOCAL_UID could not write.
+      - type: bind
+        source: ${STORAGE_SEAWEEDFS_DATA_DIR:-./data/seaweedfs}
+        target: /data
+        bind:
+          create_host_path: false

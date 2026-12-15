@@ -74,8 +74,9 @@ services:
       - 3306:3306
 
   # Object storage backing the seaweedfs driver (see x-api-env above).
-  # `-s3` is required to enable the S3 gateway at all (the image's default
-  # command does not start it).
+  # `weed mini` runs the master, volume server, filer, S3 gateway and Admin UI in
+  # one process. See "Local SeaweedFS" in README.md for where the data is kept,
+  # the capacity settings and the Admin UI.
   seaweedfs:
     image: chrislusf/seaweedfs
     command:
@@ -98,7 +99,9 @@ services:
       # Without a password the Admin UI binds to loopback inside the container, so the
       # published port below would not work. Override the default on a shared host.
       - -admin.password=${STORAGE_SEAWEEDFS_PASSWORD:-devadmin123}
-    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    # No `user:` here: the image's entrypoint starts as root, makes the seaweed user
+    # (UID/GID 1000) own /data and then drops to that user, which is what a named volume
+    # needs. compose.seaweedfs-host-dir.yaml sets `user:` for a host directory instead.
     environment:
       # SeaweedFS bootstraps an admin S3 identity from these, and it must match
       # STORAGE_SEAWEEDFS_USERNAME/PASSWORD in x-api-env above. Without them the gateway has
@@ -113,7 +116,9 @@ services:
       - "8333:8333" # S3 API
       - "9333:9333" # Master UI / cluster status
       - "9001:8888" # Filer UI (remapped; 8888/8889/8890 are provider/admin/user_signup API ports)
-      - "23646:23646" # Admin UI (login: admin / STORAGE_SEAWEEDFS_PASSWORD)
+      # Admin UI (login: admin / STORAGE_SEAWEEDFS_PASSWORD). Published on the host's
+      # loopback only: it is a management console with a well-known default password.
+      - "127.0.0.1:23646:23646"
     volumes:
       # All the SeaweedFS state lives under /data. It holds:
       #   <bucket>_<id>.dat / .idx / .vif   volume data files
@@ -121,21 +126,13 @@ services:
       #   filerldb2/                        filer metadata (LevelDB)
       #   admin/                            Admin UI settings and job history
       #   worker/                           worker id
-      #   mini.options                      pinned options (volume size limit etc.)
+      #   mini.options                      options of the last start (see README.md)
       #
-      # Choose where to keep it by leaving exactly ONE of the two lines below uncommented.
-      #
-      # (1) Docker named volume (default): managed by Docker, not visible from the host.
-      #     It is declared under the top-level `volumes:` at the end of this file.
+      # By default it is the Docker named volume below (declared under the top-level
+      # `volumes:` at the end of this file). To keep it in a host directory instead, add
+      # compose.seaweedfs-host-dir.yaml, which replaces this mount:
+      #   COMPOSE_FILE=compose.yaml:compose.seaweedfs-host-dir.yaml
       - seaweedfs-data:/data
-      # (2) Host directory: shared with the host (STORAGE_SEAWEEDFS_DATA_DIR, default
-      #     ./data/seaweedfs relative to this file). The container runs as LOCAL_UID:LOCAL_GID
-      #     (see `user:` above), so the files are owned by the host user. To use it, comment
-      #     out (1) and uncomment (2).
-      #     Back it up with the container STOPPED (a LevelDB directory must not be copied while
-      #     it is in use):
-      #       docker compose stop seaweedfs && cp -a <dir> <backup> && docker compose start seaweedfs
-      # - ${STORAGE_SEAWEEDFS_DATA_DIR:-./data/seaweedfs}:/data
     healthcheck:
       # Checks the S3 port specifically (not the master's :9333/cluster/status):
       # seaweedfs-bucket-init below talks to :8333, and that gateway binds about
