@@ -2,7 +2,7 @@ SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-.PHONY: generate-user-schema generate-provider-schema generate-admin-schema generate-user_signup-schema generate-all-schema run-user run-provider run-admin run-user_signup run-worker up infra-up down infra-down infra-status check-presigned-post benchmark-presigned-post fmt lint test test-scripts test-storage-compatibility migrate-create migrate-up migrate-down migrate-current migrate-check migrate-history migrate-stamp-baseline help
+.PHONY: generate-user-schema generate-provider-schema generate-admin-schema generate-user_signup-schema generate-all-schema run-user run-provider run-admin run-user_signup run-worker up infra-up down infra-down infra-status seaweedfs-data-dir check-presigned-post benchmark-presigned-post fmt lint test test-scripts test-storage-compatibility migrate-create migrate-up migrate-down migrate-current migrate-check migrate-history migrate-stamp-baseline help
 
 generate-user-schema: ## Generate user schema
 	@cd oas && $(MAKE) generate-user
@@ -63,6 +63,8 @@ generate-all-schema: ## Generate user, provider, and admin schemas
 	@$(MAKE) generate-user_signup-schema
 
 export ENV=local
+export LOCAL_UID ?= $(shell id -u)
+export LOCAL_GID ?= $(shell id -g)
 export DB_HOST=localhost
 export DB_NAME=main
 export DB_CONNECTOR=mysql+pymysql
@@ -81,6 +83,12 @@ export DB_PASSWORD=password
 export STORAGE_SEAWEEDFS_BUCKET_NAME=oqtopus-oqtopus-dev
 export STORAGE_SEAWEEDFS_USERNAME=devadmin
 export STORAGE_SEAWEEDFS_PASSWORD=devadmin123
+# STORAGE_SEAWEEDFS_DATA_DIR, STORAGE_SEAWEEDFS_VOLUME_MAX and
+# STORAGE_SEAWEEDFS_VOLUME_SIZE_LIMIT_MB are deliberately not set here: their defaults live in
+# compose.yaml / compose.seaweedfs-host-dir.yaml only. A value given on the make command line
+# or in the environment is passed on as it is, and otherwise docker compose takes it from
+# backend/.env or its default, so `make`, oqtopus-cli and plain `docker compose` all resolve
+# the same value. See "Local SeaweedFS" in README.md.
 export STORAGE_SEAWEEDFS_ENDPOINT_URL=http://localhost:8333
 export STORAGE_SEAWEEDFS_PUBLIC_ENDPOINT_URL=http://localhost:8333
 export STORAGE_LOCAL_MINIO_BUCKET_NAME=oqtopus-oqtopus-dev
@@ -155,6 +163,18 @@ infra-status: ## Show whether the DB and storage are running (fails only if the 
 	@# Stopped (exit code 3) is a normal state, not an error. Use
 	@# `uv run oqtopus-cloud-infra status` directly to get the exit code.
 	@rc=0; uv run oqtopus-cloud-infra status || rc=$$?; [ $$rc -eq 3 ] || exit $$rc
+
+seaweedfs-data-dir: ## Create the SeaweedFS data directory as the current user (needed once, only with compose.seaweedfs-host-dir.yaml)
+	@# The directory is taken from docker compose itself, so that it is the one the bind mount
+	@# uses (command line, environment, backend/.env, then the default). -f ignores
+	@# COMPOSE_FILE, so this works whichever compose files are selected.
+	@# mkdir -p leaves an existing directory, its owner and its mode as they are.
+	@# `set` because GNU Make 3.81 (macOS) ignores .SHELLFLAGS; a failure must fail the target.
+	@set -euo pipefail; \
+	config=$$(docker compose -f compose.yaml -f compose.seaweedfs-host-dir.yaml config --format json seaweedfs); \
+	dir=$$(printf '%s' "$$config" | uv run --no-project --python 3 python -I -c 'import json, sys; print(next(v["source"] for v in json.load(sys.stdin)["services"]["seaweedfs"]["volumes"] if v["target"] == "/data"))'); \
+	mkdir -p -- "$$dir"; \
+	echo "SeaweedFS data directory: $$dir"
 
 up: infra-up ## Start the DB, storage and otel-collector
 	@docker compose up -d otel-collector

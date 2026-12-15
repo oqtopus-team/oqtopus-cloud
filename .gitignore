@@ -223,3 +223,6 @@ backend/benchmark-results/
 
 # Real-backend storage compatibility reports
 backend/storage-compatibility-results/
+
+# Local SeaweedFS data kept in a host directory (backend/compose.seaweedfs-host-dir.yaml)
+backend/data/
