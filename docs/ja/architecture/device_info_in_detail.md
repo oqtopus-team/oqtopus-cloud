@@ -82,9 +82,12 @@ engine はこの flow を provider API 経由で使います。起動時に `Dev
 
 起動後も、fetch した `device_info` payload または `calibrated_at` が変化したときに、同じ upload flow が再実行されます。
 
+同じデバイスへの書き込みは、Admin upload や再試行も含め、upload から確定まで呼び出し側で直列化する必要があります。前の確定要求がまだ完了する可能性がある間は、次の書き込みを開始しないでください。Cloud API はこの順序を保証しないため、守られない場合は別の upload が履歴に保存される可能性があります。
+
 ## 上書きと削除のセマンティクス
 
 storage key は決定的なので、同じ `device_id` に対して新しい archive を upload すると前のオブジェクトを上書きします。最後に成功した upload が新しい source of truth になります。
+この上書きは確定前に行われ、確定に失敗しても元には戻りません。
 
 Admin API の `DELETE /devices/{device_id}` は、次の両方を削除します。
 

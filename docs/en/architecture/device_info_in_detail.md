@@ -81,9 +81,12 @@ The engine uses this flow through the provider API. On startup, `DeviceGatewayFe
 
 After startup, the same upload flow runs again whenever the fetched `device_info` payload or `calibrated_at` changes.
 
+Callers must serialize all writes for the same device from upload through confirmation, including Admin uploads and retries. Do not start another write while an earlier confirmation may still complete. The Cloud API does not enforce this ordering; otherwise a confirmation may archive a different upload.
+
 ## Overwrite and Delete Semantics
 
 Because the storage key is deterministic, uploading a new archive for the same `device_id` overwrites the previous object. The latest successful upload becomes the new source of truth.
+This overwrite happens before confirmation and is not rolled back if confirmation fails.
 
 `DELETE /devices/{device_id}` in the Admin API removes both:
 
