@@ -27,6 +27,23 @@ resource "aws_s3_bucket" "this" {
   }
 }
 
+resource "aws_s3_bucket_lifecycle_configuration" "device_info_uploads" {
+  bucket = aws_s3_bucket.this.id
+
+  rule {
+    id     = "expire-device-info-uploads"
+    status = "Enabled"
+
+    filter {
+      prefix = "device_info_uploads/"
+    }
+
+    expiration {
+      days = 1
+    }
+  }
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
   bucket = aws_s3_bucket.this.id
 

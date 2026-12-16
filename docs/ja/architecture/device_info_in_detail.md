@@ -17,7 +17,8 @@ devices/<device_id>/device_info.zip
 
 | Object | 慣例上の zip 内エントリ名 | 作成者 | 利用者 | payload format | 備考 |
 | --- | --- | --- | --- | --- | --- |
-| `devices/<device_id>/device_info.zip` | `device_info.json` | Admin client, Provider, Engine | Admin, User, SDK | デバイス JSON payload | 現在 storage-backed なデバイス payload はこれだけです。 |
+| `devices/<device_id>/device_info.zip` | `device_info.json` | Admin client, Provider 確定処理 | Admin, User, SDK | デバイス JSON payload | 現在のデバイス情報です。 |
+| `device_info_uploads/<device_id>/<upload_id>/device_info.zip` | `device_info.json` | Provider, Engine | Provider 確定処理 | デバイス JSON payload | 確認要求に対応付けられた一時アップロードです。 |
 
 デフォルトのストレージドライバーは S3 です。
 オンプレ環境やローカル開発では `local` や `seaweedfs` も使えます（`local:minio` は将来的に廃止する方針ですが、SeaweedFS への移行期間中は非推奨として利用できます。[ストレージバックエンドの選定](storage_backend_selection.md) を参照）が、API 契約は同じです。API は upload presigned URL data または download presigned URL を返し、クライアントは archive をストレージバックエンドへ直接転送します。
@@ -61,37 +62,41 @@ sequenceDiagram
    alt Admin フロー
       Client->>API: PATCH /devices/{id} with remaining DB fields only
    else Provider / Engine フロー
-      Client->>API: PATCH /devices/{id}/device_info with calibrated_at
+      Client->>API: PATCH /devices/{id}/device_info with upload_id and calibrated_at
    end
    API-->>Client: update accepted
 ```
 
 ## Provider / Engine の流れ
 
-Provider 側の upload も同じ storage convention を使いますが、確定用 endpoint は専用です。
+Provider 側の upload は個別の一時オブジェクトと専用の確定用 endpoint を使います。
 
-1. Provider API の `GET /devices/{device_id}/device_info/upload` で upload 先を取得します。
+1. Provider API の `GET /devices/{device_id}/device_info/upload` で upload 先と `upload_id` を取得します。
 2. `device_info.zip` をストレージへ直接アップロードします。
-3. `PATCH /devices/{device_id}/device_info` に `calibrated_at` を渡して upload を確定します。
+3. `PATCH /devices/{device_id}/device_info` に同じ `upload_id` と `calibrated_at` を渡して upload を確定します。確定処理はその upload を履歴に保存し、現在のデバイス情報を更新します。
 
 engine はこの flow を provider API 経由で使います。起動時に `DeviceGatewayFetcher` が device gateway から初回 fetch を行い、device repository update sequence を呼びます。device_info update が有効な場合、repository は次の順で処理します。
 
 1. presigned upload 先を取得する
-2. `devices/<device_id>/device_info.zip` を upload する
-3. `PATCH /devices/{device_id}/device_info` に `calibrated_at` を渡す
+2. 返された一時 upload 先にアップロードする
+3. `PATCH /devices/{device_id}/device_info` に `upload_id` と `calibrated_at` を渡す
 
 起動後も、fetch した `device_info` payload または `calibrated_at` が変化したときに、同じ upload flow が再実行されます。
 
+ID 対応済み Engine をこの Cloud API より先にデプロイしてください。新 Engine は upload ID を返さない旧 API にも対応しますが、旧 Engine は新 Cloud API で upload を確定できません。
+
+一時 upload は確認の再試行のために保持されます。管理対象の S3 バケットでは `device_info_uploads/` のオブジェクトが1日後に期限切れになります。それ以外のストレージでは同等の削除を設定してください。期限切れ後は upload URL を再取得し、payload を再アップロードしてください。
+
 ## 上書きと削除のセマンティクス
 
-storage key は決定的なので、同じ `device_id` に対して新しい archive を upload すると前のオブジェクトを上書きします。最後に成功した upload が新しい source of truth になります。
+Admin upload は現在のオブジェクトを直接上書きします。Provider upload は確定処理が成功した時点で現在の情報になります。
 
 Admin API の `DELETE /devices/{device_id}` は、次の両方を削除します。
 
 - `devices` table の DB row
 - 存在すれば `devices/<device_id>/device_info.zip` オブジェクト
 
-これにより、device cleanup 時に孤立したストレージオブジェクトを残しません。
+Provider の一時 upload は、上記の有効期限まで残ります。
 
 ## アーカイブ構成の例
 
