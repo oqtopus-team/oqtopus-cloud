@@ -78,25 +78,27 @@ def _count_device_info_metadata(device_info: object) -> tuple[int, int]:
     return len(qubits), len(couplings)
 
 
-def _extract_device_info_metadata(device_info_data: bytes) -> tuple[int, int]:
+def _read_device_info(device_info_data: bytes) -> object:
     try:
         with zipfile.ZipFile(BytesIO(device_info_data)) as archive:
             file_names = [name for name in archive.namelist() if not name.endswith("/")]
             if len(file_names) != 1:
                 raise ValueError("device_info.zip must contain exactly one file")
             with archive.open(file_names[0]) as device_info_file:
-                device_info = json.load(device_info_file)
-        return _count_device_info_metadata(device_info)
+                return json.load(device_info_file)
     except zipfile.BadZipFile:
         pass
     except (json.JSONDecodeError, KeyError, RuntimeError, UnicodeDecodeError) as exc:
         raise ValueError("device_info.zip is invalid") from exc
 
     try:
-        device_info = json.loads(device_info_data.decode())
-        return _count_device_info_metadata(device_info)
+        return json.loads(device_info_data.decode())
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("device_info is invalid") from exc
+
+
+def _extract_device_info_metadata(device_info_data: bytes) -> tuple[int, int]:
+    return _count_device_info_metadata(_read_device_info(device_info_data))
 
 
 @router.get(
@@ -254,6 +256,11 @@ def update_device_calibration(
             return BadRequestResponse(message="calibrated_at is required")
         calibrated_at = _normalize_utc(calibrated_at)
 
+        device_info_key = get_device_info_key(device_id)
+        current_device_info = storage.get(key=device_info_key)
+        if current_device_info is None:
+            return BadRequestResponse(message="device_info is required")
+
         existing_history = (
             db.query(DeviceInfoHistory)
             .filter(
@@ -263,17 +270,19 @@ def update_device_calibration(
             .first()
         )
         if existing_history is not None:
+            archived_device_info = storage.get(
+                key=get_device_info_history_key(existing_history.history_id)
+            )
+            if archived_device_info is not None and _read_device_info(
+                current_device_info
+            ) == _read_device_info(archived_device_info):
+                return DeviceDataUpdateResponse(message="Device's data updated")
             return ConflictErrorResponse(
                 message=(
                     f"device_info_history for device_id={device_id} and "
                     f"calibrated_at={calibrated_at.isoformat()} already exists."
                 )
             )
-
-        device_info_key = get_device_info_key(device_id)
-        current_device_info = storage.get(key=device_info_key)
-        if current_device_info is None:
-            return BadRequestResponse(message="device_info is required")
 
         history_id = _get_history_id(device_id, calibrated_at)
         history_key = get_device_info_history_key(history_id)

@@ -255,10 +255,39 @@ def test_update_device_calibration_rejects_duplicate_history(test_db, test_stora
 
     request = DeviceInfoUpdate(calibrated_at=calibrated_at)
     update_device_calibration("SC", request, test_db, test_storage)
+    test_storage.put(
+        key=get_device_info_key("SC"),
+        data=json.dumps({"qubits": [{"id": 0}]}).encode(),
+    )
     actual = update_device_calibration("SC", request, test_db, test_storage)
 
     assert isinstance(actual, ConflictErrorResponse)
     assert actual.status_code == 409
+
+
+def test_update_device_calibration_accepts_identical_retry(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, tzinfo=timezone.utc)
+    device_info = _get_device_info_dict()
+    test_storage.put(
+        key=get_device_info_key("SC"), data=json.dumps(device_info).encode()
+    )
+    request = DeviceInfoUpdate(calibrated_at=calibrated_at)
+
+    assert isinstance(
+        update_device_calibration("SC", request, test_db, test_storage),
+        DeviceDataUpdateResponse,
+    )
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("device_info.json", json.dumps(device_info, indent=2))
+    test_storage.put(key=get_device_info_key("SC"), data=archive.getvalue())
+
+    actual = update_device_calibration("SC", request, test_db, test_storage)
+
+    assert isinstance(actual, DeviceDataUpdateResponse)
+    assert test_db.query(DeviceInfoHistory).count() == 1
 
 
 def test_update_device_calibration_returns_conflict_on_integrity_error(
