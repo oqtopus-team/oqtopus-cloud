@@ -348,7 +348,9 @@ def _update_job_status(
                 return BadRequestResponse(f"Invalid output file key: {s3_key}")
         values["output_files"] = json.dumps(output_files)
 
-    if request.message:
+    if request.message or (
+        model_status == JobStatus.cancelled and request.status == JobStatus.succeeded
+    ):
         values["message"] = request.message
 
     if request.execution_time:

@@ -562,11 +562,14 @@ def test_get_jobs_does_not_overwrite_concurrent_cancellation(test_db, monkeypatc
     assert job.ready_at is None
 
 
+@pytest.mark.parametrize("message", [None, "Recovered result"])
 def test_update_cancelled_job_to_succeeded_with_result(
     test_db: Session,
     test_storage,
+    message,
 ):
     job = _get_job_model(1, status=JobStatus.cancelled)
+    job.message = "Cancelled by scheduler"
     test_db.add(job)
     test_db.commit()
     test_storage.put(key="testjob1id/result.zip", data=b"{}")
@@ -577,6 +580,7 @@ def test_update_cancelled_job_to_succeeded_with_result(
             {
                 "status": "succeeded",
                 "output_files": ["testjob1id/result.zip"],
+                **({"message": message} if message is not None else {}),
             }
         ),
     )
@@ -585,6 +589,7 @@ def test_update_cancelled_job_to_succeeded_with_result(
     test_db.refresh(job)
     assert job.status == JobStatus.succeeded
     assert job.output_files == json.dumps(["result"])
+    assert job.message == message
     assert job.ended_at is not None
 
 
