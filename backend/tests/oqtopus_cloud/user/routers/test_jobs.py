@@ -20,7 +20,8 @@ from oqtopus_cloud.user.schemas.jobs import (
 
 from pydantic import ValidationError
 from pydantic.type_adapter import TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.orm import Query, Session
 
 
 def _get_user_model(
@@ -1113,6 +1114,63 @@ def test_cancel_running_job_transitions_to_cancelling(
     assert response.status_code == 200
     test_db.refresh(job)
     assert job.status == "cancelling"
+
+
+def test_cancel_does_not_overwrite_concurrent_success(test_client, test_db, monkeypatch):
+    test_db.add(_get_user_model(1))
+    job = _get_submitted_model(1)
+    job.status = "running"
+    test_db.add(job)
+    Session.commit(test_db)
+    job_id = job.id
+    ended_at = datetime.now(timezone.utc)
+    original_update = Query.update
+
+    def finish_before_cancel(query, *args, **kwargs):
+        with Session(test_db.get_bind()) as provider_db:
+            provider_db.execute(
+                update(JobModel).where(JobModel.id == job_id).values(
+                    status="succeeded", output_files='["result"]', ended_at=ended_at
+                )
+            )
+            provider_db.commit()
+        return original_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "update", finish_before_cancel)
+    response = test_client.post(f"/jobs/{job_id}/cancel")
+
+    assert response.status_code == 400
+    test_db.refresh(job)
+    assert job.status == "succeeded"
+    assert job.output_files == '["result"]'
+    assert job.ended_at is not None
+
+
+def test_submit_does_not_overwrite_concurrent_cancellation(
+    test_client, test_db, test_storage, monkeypatch
+):
+    test_db.add(_get_user_model(1))
+    job = _get_registered_model(1)
+    test_db.add(job)
+    Session.commit(test_db)
+    test_storage.put(key=f"{job.id}/input.zip", data=b"input")
+    original_update = Query.update
+
+    def cancel_before_submit(query, *args, **kwargs):
+        with Session(test_db.get_bind()) as user_db:
+            user_db.execute(
+                update(JobModel).where(JobModel.id == "testjob1id").values(status="cancelled")
+            )
+            user_db.commit()
+        return original_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "update", cancel_before_submit)
+    response = test_client.post("/jobs/testjob1id/submit", content=json.dumps(_get_submit_body()))
+
+    assert response.status_code == 400
+    test_db.refresh(job)
+    assert job.status == "cancelled"
+    assert job.submitted_at is None
 
 
 def test_submit_job_defaults_optional_infos_to_empty_objects(

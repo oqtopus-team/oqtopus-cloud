@@ -25,6 +25,8 @@ from oqtopus_cloud.provider.schemas.jobs import (
     UpdateJobTranspilerInfoRequest,
 )
 from pydantic.type_adapter import TypeAdapter
+from sqlalchemy import update
+from sqlalchemy.orm import Query
 from sqlalchemy.orm.session import Session
 
 client = TestClient(app)
@@ -478,6 +480,86 @@ def test_update_cancelling_job_to_terminal_status(
     test_db.refresh(job)
     assert job.status == terminal_status
     assert job.ended_at is not None
+
+
+def test_status_update_rechecks_concurrent_cancellation(test_db, test_storage, monkeypatch):
+    job = _get_job_model(1, status=JobStatus.running)
+    test_db.add(job)
+    Session.commit(test_db)
+    test_storage.put(key="testjob1id/result.zip", data=b"{}")
+    original_update = Query.update
+    attempts = 0
+
+    def cancel_before_finish(query, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            with Session(test_db.get_bind()) as user_db:
+                user_db.execute(
+                    update(JobModel).where(JobModel.id == "testjob1id").values(status="cancelling")
+                )
+                user_db.commit()
+        return original_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "update", cancel_before_finish)
+    response = client.patch(
+        "/jobs/testjob1id/status",
+        content=json.dumps({"status": "succeeded", "output_files": ["testjob1id/result.zip"]}),
+    )
+
+    assert response.status_code == 200
+    assert attempts == 2
+    test_db.refresh(job)
+    assert job.status == "succeeded"
+    assert job.output_files == '["result"]'
+    assert job.ended_at is not None
+
+
+def test_running_update_does_not_overwrite_concurrent_cancellation(test_db, monkeypatch):
+    job = _get_job_model(1, status=JobStatus.ready)
+    test_db.add(job)
+    Session.commit(test_db)
+    original_update = Query.update
+
+    def cancel_before_running(query, *args, **kwargs):
+        with Session(test_db.get_bind()) as user_db:
+            user_db.execute(
+                update(JobModel).where(JobModel.id == "testjob1id").values(status="cancelled")
+            )
+            user_db.commit()
+        return original_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "update", cancel_before_running)
+    response = client.patch("/jobs/testjob1id/status", content=json.dumps({"status": "running"}))
+
+    assert response.status_code == 409
+    test_db.refresh(job)
+    assert job.status == "cancelled"
+    assert job.running_at is None
+
+
+def test_get_jobs_does_not_overwrite_concurrent_cancellation(test_db, monkeypatch):
+    job = _get_job_model(1, status=JobStatus.submitted)
+    test_db.add(job)
+    Session.commit(test_db)
+    original_update = Query.update
+
+    def cancel_before_ready(query, *args, **kwargs):
+        with Session(test_db.get_bind()) as user_db:
+            user_db.execute(
+                update(JobModel).where(JobModel.id == "testjob1id").values(status="cancelled")
+            )
+            user_db.commit()
+        return original_update(query, *args, **kwargs)
+
+    monkeypatch.setattr(Query, "update", cancel_before_ready)
+    response = client.get("/jobs?device_id=SC")
+
+    assert response.status_code == 200
+    assert response.json() == []
+    test_db.refresh(job)
+    assert job.status == "cancelled"
+    assert job.ready_at is None
 
 
 def test_update_cancelled_job_to_succeeded_with_result(

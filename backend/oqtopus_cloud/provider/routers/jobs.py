@@ -36,7 +36,7 @@ from oqtopus_cloud.provider.schemas.jobs import (
     UpdateJobTranspilerInfoRequest,
     UpdateJobTranspilerInfoResponse,
 )
-from sqlalchemy import asc, select
+from sqlalchemy import asc, func, select
 from sqlalchemy.orm import Session, load_only
 
 from . import LoggerRouteHandler
@@ -125,9 +125,23 @@ def get_jobs(
             else:
                 # if status is "submitted", then update status to "ready"
                 if parse_job_status(model.status) == JobStatus.submitted:
-                    set_job_status(model, JobStatus.ready)
+                    updated = (
+                        db.query(JobModel)
+                        .filter(JobModel.id == model.id, JobModel.status == JobStatus.submitted)
+                        .update(
+                            {
+                                JobModel.status: JobStatus.ready,
+                                JobModel.ready_at: func.coalesce(JobModel.ready_at, datetime.now(utc)),
+                            },
+                            synchronize_session=False,
+                        )
+                    )
+                    if not updated:
+                        continue
+                    if fields is None or "status" in fields:
+                        job.status = JobStatus.ready
                 # checking model objects has status attribute
-                if (fields is None) or (fields is not None and "status" in fields):
+                elif (fields is None) or (fields is not None and "status" in fields):
                     job.status = JobStatus(model.status)
                 results.append(job)
         db.commit()
@@ -249,80 +263,109 @@ def update_job_status(
 ) -> JobStatusUpdateResponse | ErrorResponse:
     logger.info("invoked get_job")
     try:
-        stmt = select(JobModel).where(JobModel.id == job_id)
-        model = db.execute(stmt).scalar_one_or_none()
-        if model is None:
-            return NotFoundErrorResponse("Job not found")
-
-        model_status = parse_job_status(model.status)
-        if request.status == JobStatus.running:
-            if model_status != JobStatus.ready:
-                return ConflictErrorResponse(
-                    f"The specified job is not a status that allows transition to the status: {request.status}"
-                )
-        elif request.status == JobStatus.failed:
-            if model_status not in [JobStatus.ready, JobStatus.running, JobStatus.cancelling]:
-                return ConflictErrorResponse(
-                    f"The specified job is not a status that allows transition to the status: {request.status}"
-                )
-        elif request.status == JobStatus.succeeded:
-            cancelled_with_result = (
-                model_status == JobStatus.cancelled
-                and request.output_files is not None
-                and f"{job_id}/result.zip" in request.output_files
-            )
-            if (
-                model_status not in [JobStatus.running, JobStatus.cancelling]
-                and not cancelled_with_result
-            ):
-                return ConflictErrorResponse(
-                    f"The specified job is not a status that allows transition to the status: {request.status}"
-                )
-        elif request.status == JobStatus.cancelled:
-            if model_status not in [JobStatus.running, JobStatus.cancelling]:
-                return ConflictErrorResponse(
-                    f"The specified job is not a status that allows transition to the status: {request.status}"
-                )
-        else:
-            return BadRequestResponse(f"Invalid status: {request.status}")
-
-        set_job_status(model, request.status)
-
-        if request.output_files:
-            output_files = []
-            for s3_key in request.output_files:
-                match = re.match(s3_key_pattern, s3_key)
-                if match:
-                    if match.group("id") == job_id:
-                        if storage.does_exist(key=s3_key):
-                            output_files.append(match.group("name"))
-                        else:
-                            return BadRequestResponse(f"{s3_key} not found")
-                    else:
-                        return ConflictErrorResponse(
-                            f"Invalid output file key: {s3_key} for job_id: {job_id}"
-                        )
-                else:
-                    return BadRequestResponse(f"Invalid output file key: {s3_key}")
-            model.output_files = json.dumps(output_files)
-
-        if request.message:
-            model.message = request.message
-
-        if request.execution_time:
-            if request.execution_time < 0:
-                return BadRequestResponse(
-                    message="Execution time should not be negative."
-                )
-            model.execution_time = Decimal(str(request.execution_time))
-
-        db.commit()
-        return JobStatusUpdateResponse(message="Job status updated")
-
+        while True:
+            response = _update_job_status(job_id, request, db, storage)
+            if response is not None:
+                return response
+            db.rollback()
     except Exception as e:
         tracer.put_annotation("error", str(e))
         logger.exception(f"Internal Server Error: {e}")
         return InternalServerErrorResponse(message="Internal Server Error")
+
+
+def _update_job_status(
+    job_id: str,
+    request: JobStatusUpdate,
+    db: Session,
+    storage: AbstractStorage,
+) -> JobStatusUpdateResponse | ErrorResponse | None:
+    stmt = select(JobModel).where(JobModel.id == job_id)
+    model = db.execute(stmt).scalar_one_or_none()
+    if model is None:
+        return NotFoundErrorResponse("Job not found")
+
+    model_status = parse_job_status(model.status)
+    if request.status == JobStatus.running:
+        if model_status != JobStatus.ready:
+            return ConflictErrorResponse(
+                f"The specified job is not a status that allows transition to the status: {request.status}"
+            )
+    elif request.status == JobStatus.failed:
+        if model_status not in [
+            JobStatus.ready,
+            JobStatus.running,
+            JobStatus.cancelling,
+        ]:
+            return ConflictErrorResponse(
+                f"The specified job is not a status that allows transition to the status: {request.status}"
+            )
+    elif request.status == JobStatus.succeeded:
+        cancelled_with_result = (
+            model_status == JobStatus.cancelled
+            and request.output_files is not None
+            and f"{job_id}/result.zip" in request.output_files
+        )
+        if (
+            model_status not in [JobStatus.running, JobStatus.cancelling]
+            and not cancelled_with_result
+        ):
+            return ConflictErrorResponse(
+                f"The specified job is not a status that allows transition to the status: {request.status}"
+            )
+    elif request.status == JobStatus.cancelled:
+        if model_status not in [JobStatus.running, JobStatus.cancelling]:
+            return ConflictErrorResponse(
+                f"The specified job is not a status that allows transition to the status: {request.status}"
+            )
+    else:
+        return BadRequestResponse(f"Invalid status: {request.status}")
+
+    values: dict[str, Any] = {"status": request.status}
+    if request.status == JobStatus.running and model.running_at is None:
+        values["running_at"] = datetime.now(utc)
+    elif (
+        request.status in [JobStatus.succeeded, JobStatus.failed, JobStatus.cancelled]
+        and model.ended_at is None
+    ):
+        values["ended_at"] = datetime.now(utc)
+
+    if request.output_files:
+        output_files = []
+        for s3_key in request.output_files:
+            match = re.match(s3_key_pattern, s3_key)
+            if match:
+                if match.group("id") == job_id:
+                    if storage.does_exist(key=s3_key):
+                        output_files.append(match.group("name"))
+                    else:
+                        return BadRequestResponse(f"{s3_key} not found")
+                else:
+                    return ConflictErrorResponse(
+                        f"Invalid output file key: {s3_key} for job_id: {job_id}"
+                    )
+            else:
+                return BadRequestResponse(f"Invalid output file key: {s3_key}")
+        values["output_files"] = json.dumps(output_files)
+
+    if request.message:
+        values["message"] = request.message
+
+    if request.execution_time:
+        if request.execution_time < 0:
+            return BadRequestResponse(message="Execution time should not be negative.")
+        values["execution_time"] = Decimal(str(request.execution_time))
+
+    updated = (
+        db.query(JobModel)
+        .filter(JobModel.id == job_id, JobModel.status == model.status)
+        .update(values, synchronize_session=False)
+    )
+    if not updated:
+        return None
+
+    db.commit()
+    return JobStatusUpdateResponse(message="Job status updated")
 
 
 @router.put(
@@ -412,27 +455,6 @@ def is_object_field(fld: str) -> bool:
         return True
 
     return False
-
-
-def set_job_status(model: JobModel, status: str | JobStatus) -> None:
-    if isinstance(status, str):
-        status = JobStatus(status)
-
-    model.status = status
-    if status == JobStatus.ready:
-        if model.ready_at is None:
-            model.ready_at = datetime.now(utc)
-    elif status == JobStatus.running:
-        if model.running_at is None:
-            model.running_at = datetime.now(utc)
-    elif (
-        status == JobStatus.succeeded
-        or status == JobStatus.failed
-        or status == JobStatus.cancelled
-    ):
-        if model.ended_at is None:
-            model.ended_at = datetime.now(utc)
-    return
 
 
 def model_to_schema(model: JobModel, storage: AbstractStorage) -> JobDef | ValueError:
