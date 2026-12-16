@@ -29,7 +29,7 @@ jobs:
       - name: start_time
         in: query
         description: |-
-          Allows to filter the list of jobs to fetch by submission time. If specified only jobs with submission time (submitted_at property) >= start_time are returned.
+          Allows to filter the list of jobs to fetch by submission time. If specified only jobs with submission time (submitted_at property) >= start_time are returned. A date or date-time without a UTC offset is treated as UTC.
         required: false
         schema:
           type: string
@@ -38,7 +38,7 @@ jobs:
       - name: end_time
         in: query
         description: |-
-          Allows to filter the list of jobs to fetch by to submission time. If specified only jobs with submission time (submitted_at property) <= end_time are returned.
+          Allows to filter the list of jobs to fetch by to submission time. If specified only jobs with submission time (submitted_at property) <= end_time are returned. A date or date-time without a UTC offset is treated as UTC.
         required: false
         schema:
           type: string
@@ -63,7 +63,7 @@ jobs:
         in: query
         description: |-
           Set jobs list page number to fetch.
-          If requested page number exceeds number of all pages last page is returned.
+          If the requested page number is within the allowed range but exceeds the total number of pages, the API returns an empty list.
         required: false
         schema:
           type: integer

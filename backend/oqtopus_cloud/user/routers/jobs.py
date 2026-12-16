@@ -52,6 +52,15 @@ from . import LoggerRouteHandler
 
 utc = ZoneInfo("UTC")
 
+
+def _parse_time_as_utc(value: str) -> datetime:
+    """Parse an ISO 8601 date or date-time. A value without an offset is UTC."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=utc)
+    return parsed.astimezone(utc)
+
+
 router: APIRouter = APIRouter(route_class=LoggerRouteHandler)
 
 DEFAULT_PAGE_INDEX = 1
@@ -320,10 +329,10 @@ def get_jobs(
         # Filtering Jobs
         try:
             if start_time is not None:
-                stime = datetime.fromisoformat(start_time).astimezone(utc)
+                stime = _parse_time_as_utc(start_time)
                 stmt = stmt.filter(JobModel.submitted_at >= stime)
             if end_time is not None:
-                etime = datetime.fromisoformat(end_time).astimezone(utc)
+                etime = _parse_time_as_utc(end_time)
                 stmt = stmt.filter(JobModel.submitted_at <= etime)
         except (ValueError, OverflowError):
             return BadRequestResponse(

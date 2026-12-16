@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -636,6 +637,63 @@ def test_get_jobs_invalid_time(
     assert response.json() == {
         "message": "start_time and end_time must be ISO 8601 date-times within the supported range"
     }
+
+
+@pytest.fixture
+def server_timezone_tokyo(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    "without_offset, with_z, expect_ids",
+    [
+        (
+            "start_time=2024-03-04T15:00:00",
+            "start_time=2024-03-04T15:00:00Z",
+            ["testjob2id"],
+        ),
+        (
+            "end_time=2024-03-04T15:00:00",
+            "end_time=2024-03-04T15:00:00Z",
+            ["testjob1id"],
+        ),
+        ("start_time=2024-03-05", "start_time=2024-03-05T00:00:00Z", []),
+        (
+            "end_time=2024-03-05",
+            "end_time=2024-03-05T00:00:00Z",
+            ["testjob1id", "testjob2id"],
+        ),
+    ],
+)
+def test_get_jobs_time_without_offset_is_utc(
+    test_client,
+    test_db,
+    server_timezone_tokyo,
+    without_offset,
+    with_z,
+    expect_ids,
+):
+    """_summary_
+    start_time and end_time without an offset mean UTC, whatever the server's time zone
+    """
+
+    test_db.flush()
+    test_db.add(_get_submitted_model(1))
+    # 2024-03-04T20:00:00Z is already 2024-03-05 in Asia/Tokyo
+    late_job = _get_submitted_model(2)
+    late_job.submitted_at = datetime(2024, 3, 4, 20, 0, 0, tzinfo=timezone.utc)
+    test_db.add(late_job)
+    test_db.commit()
+
+    for query in (without_offset, with_z):
+        response = test_client.get(f"/jobs?{query}&fields=job_id&order=ASC")
+
+        assert response.status_code == 200
+        assert [job["job_id"] for job in response.json()] == expect_ids
 
 
 def test_get_jobs_filtering_start_time(
