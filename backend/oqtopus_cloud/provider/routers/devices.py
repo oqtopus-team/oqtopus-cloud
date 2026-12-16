@@ -3,7 +3,7 @@ import json
 import zipfile
 from enum import Enum
 from io import BytesIO
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import (
     APIRouter,
@@ -18,7 +18,6 @@ from oqtopus_cloud.common.storages import AbstractStorage, get_storage
 from oqtopus_cloud.common.storages.storage_utils import (
     get_device_info_history_key,
     get_device_info_key,
-    get_device_info_upload_key,
 )
 from oqtopus_cloud.provider.conf import logger, tracer
 from oqtopus_cloud.provider.schemas.devices import (
@@ -102,19 +101,6 @@ def _extract_device_info_metadata(device_info_data: bytes) -> tuple[int, int]:
     return _count_device_info_metadata(_read_device_info(device_info_data))
 
 
-def _restore_device_info(
-    storage: AbstractStorage, key: str, previous_data: bytes | None
-) -> None:
-    try:
-        if previous_data is None:
-            if storage.does_exist(key):
-                storage.delete(key)
-        else:
-            storage.put(key=key, data=previous_data)
-    except Exception:
-        logger.exception("Failed to restore device_info after calibration failure")
-
-
 @router.get(
     "/devices/{device_id}/device_info/upload",
     response_model=DeviceInfoUploadResponse,
@@ -134,12 +120,10 @@ def get_device_info_upload_url(
         device = db.get(Device, device_id)
         if device is None:
             return NotFoundErrorResponse(f"device_id={device_id} is not found.")
-        upload_id = uuid4()
         return DeviceInfoUploadResponse(
-            upload_id=upload_id,
             presigned_url=DeviceInfoUploadPresignedURL(
                 **storage.get_upload_presigned_url_data(
-                    key=get_device_info_upload_key(device_id, str(upload_id))
+                    key=get_device_info_key(device_id)
                 )
             ),
         )
@@ -262,9 +246,6 @@ def update_device_calibration(
         BadRequest: If the uploaded device_info or calibrated timestamp is missing.
     """
     logger.info("invoked update_device")
-    device_info_key = get_device_info_key(device_id)
-    previous_device_info: bytes | None = None
-    current_write_started = False
     try:
         device = (
             db.query(Device)
@@ -280,11 +261,10 @@ def update_device_calibration(
             return BadRequestResponse(message="calibrated_at is required")
         calibrated_at = _normalize_utc(calibrated_at)
 
-        upload_key = get_device_info_upload_key(device_id, str(request.upload_id))
-        uploaded_device_info = storage.get(key=upload_key)
-        if uploaded_device_info is None:
+        device_info_key = get_device_info_key(device_id)
+        current_device_info = storage.get(key=device_info_key)
+        if current_device_info is None:
             return BadRequestResponse(message="device_info is required")
-        n_qubits, n_couplings = _extract_device_info_metadata(uploaded_device_info)
 
         existing_history = (
             db.query(DeviceInfoHistory)
@@ -299,7 +279,7 @@ def update_device_calibration(
                 key=get_device_info_history_key(existing_history.history_id)
             )
             if archived_device_info is not None and _read_device_info(
-                uploaded_device_info
+                current_device_info
             ) == _read_device_info(archived_device_info):
                 return DeviceDataUpdateResponse(message="Device's data updated")
             return ConflictErrorResponse(
@@ -311,10 +291,13 @@ def update_device_calibration(
 
         history_id = _get_history_id(device_id, calibrated_at)
         history_key = get_device_info_history_key(history_id)
-        storage.put(key=history_key, data=uploaded_device_info)
-        previous_device_info = storage.get(key=device_info_key)
-        current_write_started = True
-        storage.put(key=device_info_key, data=uploaded_device_info)
+        archived_device_info = storage.get(key=history_key)
+        if archived_device_info is None:
+            archived_device_info = current_device_info
+            n_qubits, n_couplings = _extract_device_info_metadata(archived_device_info)
+            storage.put(key=history_key, data=archived_device_info)
+        else:
+            n_qubits, n_couplings = _extract_device_info_metadata(archived_device_info)
 
         device.calibrated_at = calibrated_at
         db.add(
@@ -329,8 +312,6 @@ def update_device_calibration(
         try:
             db.commit()
         except IntegrityError:
-            _restore_device_info(storage, device_info_key, previous_device_info)
-            current_write_started = False
             db.rollback()
             return ConflictErrorResponse(
                 message=(
@@ -340,13 +321,9 @@ def update_device_calibration(
             )
         return DeviceDataUpdateResponse(message="Device's data updated")
     except ValueError as e:
-        if current_write_started:
-            _restore_device_info(storage, device_info_key, previous_device_info)
         db.rollback()
         return BadRequestResponse(message=str(e))
     except Exception as e:
-        if current_write_started:
-            _restore_device_info(storage, device_info_key, previous_device_info)
         db.rollback()
         tracer.put_annotation("error", str(e))
         logger.exception(f"Internal Server Error: {e}")

@@ -17,8 +17,7 @@ The object key is fixed by the backend. Clients conventionally upload a zip cont
 
 | Object | Conventional archive entry name | Producer | Consumer | Payload format | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `devices/<device_id>/device_info.zip` | `device_info.json` | Admin client, Provider confirmation | Admin, User, SDKs | Device JSON payload | Current device information. |
-| `device_info_uploads/<device_id>/<upload_id>/device_info.zip` | `device_info.json` | Provider, Engine | Provider confirmation | Device JSON payload | Temporary upload bound to its confirmation. |
+| `devices/<device_id>/device_info.zip` | `device_info.json` | Admin client, Provider, Engine | Admin, User, SDKs | Device JSON payload | The only storage-backed device payload currently supported. |
 
 The default storage driver is S3. Self-hosted deployments and local development can use `local` or `seaweedfs` — `local:minio` is planned for removal and remains available as a deprecated driver during migration to SeaweedFS, see [Storage Backend Selection](storage_backend_selection.md) — but the API contract is the same: the API returns upload presigned URL data or download presigned URLs, and clients transfer the archive directly to the storage backend.
 
@@ -61,41 +60,37 @@ sequenceDiagram
    alt Admin flow
       Client->>API: PATCH /devices/{id} with remaining DB fields only
    else Provider or Engine flow
-      Client->>API: PATCH /devices/{id}/device_info with upload_id and calibrated_at
+      Client->>API: PATCH /devices/{id}/device_info with calibrated_at
    end
    API-->>Client: update accepted
 ```
 
 ## Provider and Engine Flow
 
-Provider-side uploads use a unique temporary object and a dedicated confirmation endpoint:
+Provider-side uploads follow the same storage convention but use a dedicated confirmation endpoint:
 
-1. Request an upload target and `upload_id` with `GET /devices/{device_id}/device_info/upload` on the Provider API.
+1. Request an upload target with `GET /devices/{device_id}/device_info/upload` on the Provider API.
 2. Upload `device_info.zip` directly to storage.
-3. Confirm the upload with `PATCH /devices/{device_id}/device_info`, supplying the same `upload_id` and its `calibrated_at` timestamp. Confirmation archives that upload and updates the current device information.
+3. Confirm the upload with `PATCH /devices/{device_id}/device_info` and a `calibrated_at` timestamp.
 
 The engine uses this flow through the provider API. On startup, `DeviceGatewayFetcher` performs an initial fetch from the device gateway and calls the device repository update sequence. If device-info updates are enabled, the repository:
 
 1. requests a presigned upload target,
-2. uploads to the returned temporary target,
-3. calls `PATCH /devices/{device_id}/device_info` with `upload_id` and `calibrated_at`.
+2. uploads `devices/<device_id>/device_info.zip`,
+3. calls `PATCH /devices/{device_id}/device_info` with `calibrated_at`.
 
 After startup, the same upload flow runs again whenever the fetched `device_info` payload or `calibrated_at` changes.
 
-Deploy the ID-aware Engine before this Cloud API. It supports the older API without an upload ID; an older Engine cannot confirm uploads after this Cloud API is deployed.
-
-Temporary uploads are retained for confirmation retries. The managed S3 bucket expires `device_info_uploads/` objects after one day; configure equivalent cleanup for other storage backends. After expiration, request a new upload URL and upload the payload again.
-
 ## Overwrite and Delete Semantics
 
-An Admin upload overwrites the current object directly. A Provider upload becomes current only when its confirmation succeeds.
+Because the storage key is deterministic, uploading a new archive for the same `device_id` overwrites the previous object. The latest successful upload becomes the new source of truth.
 
 `DELETE /devices/{device_id}` in the Admin API removes both:
 
 - the database row in `devices`, and
 - the storage object `devices/<device_id>/device_info.zip` if it exists.
 
-Temporary Provider uploads remain until the configured expiration described above.
+This keeps device cleanup from leaving orphaned storage objects behind.
 
 ## Example Archive Layout
 
