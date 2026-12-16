@@ -63,14 +63,6 @@ paths:
                 $ref: '#/components/schemas/error.NotFoundError'
               example:
                 message: Device not found
-        '409':
-          description: Conflict
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/error.ConflictError'
-              example:
-                message: Device history already exists
         '500':
           description: Internal Server Error
           content:
@@ -184,6 +176,14 @@ paths:
                 $ref: '#/components/schemas/error.NotFoundError'
               example:
                 message: Device not found
+        '409':
+          description: Conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/error.ConflictError'
+              example:
+                message: Device history already exists with different content
         '500':
           description: Internal Server Error
           content:
@@ -579,14 +579,6 @@ components:
           nullable: false
       required:
         - message
-    error.ConflictError:
-      type: object
-      properties:
-        message:
-          type: string
-          nullable: false
-      required:
-        - message
     error.InternalServerError:
       type: object
       properties:
@@ -626,6 +618,14 @@ components:
           example: '2023-09-10T14:00:00Z'
       required:
         - calibrated_at
+    error.ConflictError:
+      type: object
+      properties:
+        message:
+          type: string
+          nullable: false
+      required:
+        - message
     devices.DeviceInfoUploadPresignedURL:
       type: object
       description: Presigned URL for uploading device_info.zip to OQTOPUS cloud.
