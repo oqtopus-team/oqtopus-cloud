@@ -73,9 +73,13 @@ The current provider status transitions are:
 | `running` | `succeeded` | Provider API `PATCH /jobs/{job_id}/status` |
 | `running` | `failed` | Provider API `PATCH /jobs/{job_id}/status` |
 | `running` | `cancelled` | Provider API `PATCH /jobs/{job_id}/status` |
-| `registered`, `submitted`, `ready`, `running` | `cancelled` | User API `POST /jobs/{job_id}/cancel` |
+| `registered`, `submitted`, `ready` | `cancelled` | User API `POST /jobs/{job_id}/cancel` |
+| `running` | `cancelling` | User API `POST /jobs/{job_id}/cancel` |
+| `cancelling` | `succeeded`, `failed`, `cancelled` | Provider API `PATCH /jobs/{job_id}/status` |
+| `cancelled` | `succeeded` | Provider API `PATCH /jobs/{job_id}/status`, with a retained result |
 
 The `ready -> failed` transition is supported so that provider-side preprocessing failures can be reported before execution starts.
+For `cancelled -> succeeded`, the same status update must include the retained `<job_id>/result.zip` in `output_files`, and the object must exist in storage. Repeated cancellation requests for `cancelling` or `cancelled` jobs are accepted without changing the status.
 
 ## Job Input and Output Schemas
 

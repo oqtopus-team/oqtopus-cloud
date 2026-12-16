@@ -8,15 +8,15 @@ stateDiagram-v2
     submitted --> ready : job readying
     ready --> running : execution started
 
-    state join_state <<join>>
-    running --> join_state
     running --> cancelling :cancel requested
-    cancelling --> join_state :execution resolved
-
-    state join_state <<fork>>
-    join_state --> succeeded :execution succeeded
-    join_state --> failed :execution failed
-    join_state --> cancelled :execution cancelled
+    running --> succeeded :execution succeeded
+    running --> failed :execution failed
+    running --> cancelled :execution cancelled
+    ready --> failed :preprocessing failed
+    cancelling --> succeeded :execution succeeded
+    cancelling --> failed :execution failed
+    cancelling --> cancelled :execution cancelled
+    cancelled --> succeeded :retained result recovered
 
     succeeded --> [*] :deleted
     failed --> [*] :deleted
@@ -25,3 +25,5 @@ stateDiagram-v2
     ready --> cancelled :cancel requested
     cancelled --> [*] :deleted
 ```
+
+The `cancelled` to `succeeded` transition requires the same Provider status update to include an existing retained `{job_id}/result.zip` in `output_files`.
