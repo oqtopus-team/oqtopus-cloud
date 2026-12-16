@@ -198,7 +198,9 @@ jobs.Job:
       job_info:
         input: https://oqtopus-cloud.s3.amazonaws.com/jobs/7af020f6-2e38-4d70-8cf0-4349650ea08c/input.zip?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1714425600&Signature=abc123def456ghi789jkl%2Fsignature%3D
       transpiler_info:
-        qubit_allocation: { "0": 12, "1": 16 }
+        qubit_allocation:
+          "0": 12
+          "1": 16
         skip_transpilation: false
         seed_transpilation: 873
       simulator_info:
@@ -314,11 +316,11 @@ jobs.S3OperatorItem:
     pauli:
       type: string
       description: The Pauli string.
+      nullable: false
       example: "X 0 X 1"
     coeff:
-      type: number
       description: "Coefficient number in the Pauli string representation."
-      example: 1.0
+      type: number
   required:
     - pauli
 
@@ -329,6 +331,7 @@ jobs.S3SubmitJobInfo:
       type: array
       description: >-
         A list of OPENQASM3 program.
+        Required for sampling, estimation and multiprogramming jobs.
         For non-multiprogramming jobs, this field is assumed to contain exactly one program.
         Otherwise, those programs are combined according to the multiprogramming machinery.
       items:
@@ -339,8 +342,14 @@ jobs.S3SubmitJobInfo:
       type: array
       items:
         $ref: "#/jobs.S3OperatorItem"
-  required:
-    - program
+      description: >-
+        Estimation operator.
+        Required for estimation jobs.
+    sse_program:
+      type: string
+      description: >-
+        SSE user program.
+        Required for SSE jobs.
 
 jobs.S3SamplingResult:
   type: object

@@ -1,0 +1,19 @@
+.git
+.venv
+
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+
+**/.coverage*
+**/coverage*.xml
+**/htmlcov*
+
+# Local SeaweedFS data (backend/compose.seaweedfs-host-dir.yaml). The build context is the
+# repository root, and backend/Dockerfile copies all of it.
+backend/data/
+
+# Local docker compose settings (see backend/README.md), which may hold credentials.
+backend/.env
