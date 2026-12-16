@@ -1,9 +1,13 @@
 import json
+import os
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import BytesIO
+from threading import Event, local
 from typing import Dict
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
@@ -37,6 +41,8 @@ from oqtopus_cloud.provider.schemas.errors import (
     ConflictErrorResponse,
     InternalServerErrorResponse,
 )
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -288,6 +294,94 @@ def test_update_device_calibration_accepts_identical_retry(test_db, test_storage
 
     assert isinstance(actual, DeviceDataUpdateResponse)
     assert test_db.query(DeviceInfoHistory).count() == 1
+
+
+def test_concurrent_calibration_preserves_winning_archive(test_storage):
+    mysql_url = os.environ.get("OQTOPUS_TEST_MYSQL_URL")
+    if not mysql_url:
+        pytest.skip("OQTOPUS_TEST_MYSQL_URL is required for MySQL row-lock testing")
+
+    server = create_engine(mysql_url)
+    database_name = f"oqtopus_test_{uuid4().hex}"
+    with server.begin() as connection:
+        connection.execute(text(f"CREATE DATABASE `{database_name}`"))
+    engine = create_engine(make_url(mysql_url).set(database=database_name))
+    try:
+        Device.__table__.create(engine)
+        DeviceInfoHistory.__table__.create(engine)
+        with Session(engine) as session:
+            session.add(_get_model_qpu())
+            session.commit()
+
+        first_info = json.dumps(_get_device_info_dict()).encode()
+        second_info = json.dumps({"qubits": [{"id": 0}]}).encode()
+        first_write = Event()
+        release_first = Event()
+        second_done = Event()
+        second_query = Event()
+        thread_state = local()
+        device_key = get_device_info_key("SC")
+        first_storage = Mock(wraps=test_storage)
+        second_storage = Mock(wraps=test_storage)
+        first_storage.get.side_effect = lambda key: (
+            first_info if key == device_key else test_storage.get(key=key)
+        )
+        second_storage.get.side_effect = lambda key: (
+            second_info if key == device_key else test_storage.get(key=key)
+        )
+
+        def delayed_put(key, data):
+            first_write.set()
+            if not release_first.wait(10):
+                raise TimeoutError("first confirmation was not released")
+            test_storage.put(key=key, data=data)
+
+        first_storage.put.side_effect = delayed_put
+        request = DeviceInfoUpdate(
+            calibrated_at=datetime(2025, 4, 1, 12, 34, 56, tzinfo=timezone.utc)
+        )
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def detect_second_query(conn, cursor, statement, parameters, context, many):
+            if getattr(thread_state, "second", False) and "FROM devices" in statement:
+                second_query.set()
+
+        def confirm(storage, done=None):
+            try:
+                thread_state.second = done is not None
+                with Session(engine) as session:
+                    return update_device_calibration("SC", request, session, storage)
+            finally:
+                if done is not None:
+                    done.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(confirm, first_storage)
+            assert first_write.wait(10)
+            second = executor.submit(confirm, second_storage, second_done)
+            try:
+                assert second_query.wait(10)
+                completed_early = second_done.wait(1)
+            finally:
+                release_first.set()
+            first_result = first.result(timeout=10)
+            second_result = second.result(timeout=10)
+
+        assert not completed_early
+        assert isinstance(first_result, DeviceDataUpdateResponse)
+        assert isinstance(second_result, ConflictErrorResponse)
+        with Session(engine) as session:
+            history = session.query(DeviceInfoHistory).one()
+            assert history.n_qubits == 2
+            assert (
+                test_storage.get(get_device_info_history_key(history.history_id))
+                == first_info
+            )
+    finally:
+        engine.dispose()
+        with server.begin() as connection:
+            connection.execute(text(f"DROP DATABASE `{database_name}`"))
+        server.dispose()
 
 
 def test_update_device_calibration_returns_conflict_on_integrity_error(

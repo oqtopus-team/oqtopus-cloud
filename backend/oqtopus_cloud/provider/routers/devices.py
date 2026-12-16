@@ -247,7 +247,12 @@ def update_device_calibration(
     """
     logger.info("invoked update_device")
     try:
-        device = db.get(Device, device_id)
+        device = (
+            db.query(Device)
+            .filter(Device.id == device_id)
+            .with_for_update()
+            .one_or_none()
+        )
         if device is None:
             return NotFoundErrorResponse(f"device_id={device_id} is not found.")
         calibrated_at = request.calibrated_at
