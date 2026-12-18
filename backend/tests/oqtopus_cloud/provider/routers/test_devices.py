@@ -1,13 +1,23 @@
 import json
+import os
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from io import BytesIO
+from threading import Event, local
 from typing import Dict
+from unittest.mock import Mock, patch
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
+import pytest
 from oqtopus_cloud.common.models.device import (
     Device,
 )
+from oqtopus_cloud.common.models.device_info_history import DeviceInfoHistory
 from oqtopus_cloud.common.storages.storage_utils import (
+    get_device_info_history_key,
     get_device_info_key,
 )
 from oqtopus_cloud.provider.lambda_function import app
@@ -26,7 +36,15 @@ from oqtopus_cloud.provider.schemas.devices import (
     UpdateDeviceResponse,
 )
 from oqtopus_cloud.provider.schemas.devices import Status as DeviceStatus
-from oqtopus_cloud.provider.schemas.errors import BadRequestResponse
+from oqtopus_cloud.provider.schemas.errors import (
+    BadRequestResponse,
+    ConflictErrorResponse,
+    InternalServerErrorResponse,
+)
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 utc = ZoneInfo("UTC")
 client = TestClient(app)
@@ -44,6 +62,14 @@ def _get_calibration_dict() -> Dict:
         "gateDuration": {"sx": {"0": 29.3, "1": 50.9, "2": 45.4}},
     }
     return calib_dict
+
+
+def _get_device_info_dict() -> Dict:
+    return {
+        "device_id": "SC",
+        "qubits": [{"id": 0}, {"id": 1}],
+        "couplings": [{"control": 0, "target": 1}],
+    }
 
 
 def _get_model_sim():
@@ -134,7 +160,9 @@ def test_update_device_calibration_qpu(test_db, test_storage):
     test_db.commit()
     device = test_db.get(Device, "SC")
     device_info_key = get_device_info_key(device.id)
-    test_storage.put(key=device_info_key, data=json.dumps(_get_calibration_dict()).encode())
+    test_storage.put(
+        key=device_info_key, data=json.dumps(_get_calibration_dict()).encode()
+    )
     # Act
     request = DeviceInfoUpdate(
         calibrated_at=datetime.now(ZoneInfo("Asia/Tokyo")),
@@ -155,7 +183,9 @@ def test_update_device_calibration_sim(test_db, test_storage):
     test_db.commit()
     device = test_db.get(Device, "SC2")
     device_info_key = get_device_info_key(device.id)
-    test_storage.put(key=device_info_key, data=json.dumps(_get_calibration_dict()).encode())
+    test_storage.put(
+        key=device_info_key, data=json.dumps(_get_calibration_dict()).encode()
+    )
     # Act
     request = DeviceInfoUpdate(
         calibrated_at=datetime.now(ZoneInfo("Asia/Tokyo")),
@@ -186,7 +216,9 @@ def test_update_device_calibration_with_uploaded_device_info(test_db, test_stora
     test_db.add(_get_model_qpu())
     test_db.commit()
     device_info_key = get_device_info_key("SC")
-    test_storage.put(key=device_info_key, data=json.dumps(_get_calibration_dict()).encode())
+    test_storage.put(
+        key=device_info_key, data=json.dumps(_get_calibration_dict()).encode()
+    )
 
     request = DeviceInfoUpdate(
         calibrated_at=datetime.now(ZoneInfo("Asia/Tokyo")),
@@ -196,6 +228,223 @@ def test_update_device_calibration_with_uploaded_device_info(test_db, test_stora
     assert actual == DeviceDataUpdateResponse(message="Device's data updated")
     assert test_storage.does_exist(key=device_info_key)
     assert test_db.get(Device, "SC").calibrated_at == request.calibrated_at
+
+
+def test_update_device_calibration_creates_history(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    device_info = json.dumps(_get_device_info_dict()).encode()
+    test_storage.put(key=get_device_info_key("SC"), data=device_info)
+
+    actual = update_device_calibration(
+        "SC", DeviceInfoUpdate(calibrated_at=calibrated_at), test_db, test_storage
+    )
+
+    history = test_db.query(DeviceInfoHistory).filter_by(device_id="SC").one()
+    assert actual == DeviceDataUpdateResponse(message="Device's data updated")
+    assert history.n_qubits == 2
+    assert history.n_couplings == 1
+    assert (
+        test_storage.get(key=get_device_info_history_key(history.history_id))
+        == device_info
+    )
+
+
+def test_update_device_calibration_rejects_duplicate_history(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    test_storage.put(
+        key=get_device_info_key("SC"), data=json.dumps(_get_device_info_dict()).encode()
+    )
+
+    request = DeviceInfoUpdate(calibrated_at=calibrated_at)
+    update_device_calibration("SC", request, test_db, test_storage)
+    test_storage.put(
+        key=get_device_info_key("SC"),
+        data=json.dumps({"qubits": [{"id": 0}]}).encode(),
+    )
+    actual = update_device_calibration("SC", request, test_db, test_storage)
+
+    assert isinstance(actual, ConflictErrorResponse)
+    assert actual.status_code == 409
+
+
+def test_update_device_calibration_accepts_identical_retry(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, tzinfo=timezone.utc)
+    device_info = _get_device_info_dict()
+    test_storage.put(
+        key=get_device_info_key("SC"), data=json.dumps(device_info).encode()
+    )
+    request = DeviceInfoUpdate(calibrated_at=calibrated_at)
+
+    assert isinstance(
+        update_device_calibration("SC", request, test_db, test_storage),
+        DeviceDataUpdateResponse,
+    )
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("device_info.json", json.dumps(device_info, indent=2))
+    test_storage.put(key=get_device_info_key("SC"), data=archive.getvalue())
+
+    actual = update_device_calibration("SC", request, test_db, test_storage)
+
+    assert isinstance(actual, DeviceDataUpdateResponse)
+    assert test_db.query(DeviceInfoHistory).count() == 1
+
+
+def test_concurrent_calibration_preserves_winning_archive(test_storage):
+    mysql_url = os.environ.get("OQTOPUS_TEST_MYSQL_URL")
+    if not mysql_url:
+        pytest.skip("OQTOPUS_TEST_MYSQL_URL is required for MySQL row-lock testing")
+
+    server = create_engine(mysql_url)
+    database_name = f"oqtopus_test_{uuid4().hex}"
+    with server.begin() as connection:
+        connection.execute(text(f"CREATE DATABASE `{database_name}`"))
+    engine = create_engine(make_url(mysql_url).set(database=database_name))
+    try:
+        Device.__table__.create(engine)
+        DeviceInfoHistory.__table__.create(engine)
+        with Session(engine) as session:
+            session.add(_get_model_qpu())
+            session.commit()
+
+        first_info = json.dumps(_get_device_info_dict()).encode()
+        second_info = json.dumps({"qubits": [{"id": 0}]}).encode()
+        first_write = Event()
+        release_first = Event()
+        second_done = Event()
+        second_query = Event()
+        thread_state = local()
+        device_key = get_device_info_key("SC")
+        first_storage = Mock(wraps=test_storage)
+        second_storage = Mock(wraps=test_storage)
+        first_storage.get.side_effect = lambda key: (
+            first_info if key == device_key else test_storage.get(key=key)
+        )
+        second_storage.get.side_effect = lambda key: (
+            second_info if key == device_key else test_storage.get(key=key)
+        )
+
+        def delayed_put(key, data):
+            first_write.set()
+            if not release_first.wait(10):
+                raise TimeoutError("first confirmation was not released")
+            test_storage.put(key=key, data=data)
+
+        first_storage.put.side_effect = delayed_put
+        request = DeviceInfoUpdate(
+            calibrated_at=datetime(2025, 4, 1, 12, 34, 56, tzinfo=timezone.utc)
+        )
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def detect_second_query(conn, cursor, statement, parameters, context, many):
+            if getattr(thread_state, "second", False) and "FROM devices" in statement:
+                second_query.set()
+
+        def confirm(storage, done=None):
+            try:
+                thread_state.second = done is not None
+                with Session(engine) as session:
+                    return update_device_calibration("SC", request, session, storage)
+            finally:
+                if done is not None:
+                    done.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(confirm, first_storage)
+            assert first_write.wait(10)
+            second = executor.submit(confirm, second_storage, second_done)
+            try:
+                assert second_query.wait(10)
+                completed_early = second_done.wait(1)
+            finally:
+                release_first.set()
+            first_result = first.result(timeout=10)
+            second_result = second.result(timeout=10)
+
+        assert not completed_early
+        assert isinstance(first_result, DeviceDataUpdateResponse)
+        assert isinstance(second_result, ConflictErrorResponse)
+        with Session(engine) as session:
+            history = session.query(DeviceInfoHistory).one()
+            assert history.n_qubits == 2
+            assert (
+                test_storage.get(get_device_info_history_key(history.history_id))
+                == first_info
+            )
+    finally:
+        engine.dispose()
+        with server.begin() as connection:
+            connection.execute(text(f"DROP DATABASE `{database_name}`"))
+        server.dispose()
+
+
+def test_update_device_calibration_returns_conflict_on_integrity_error(
+    test_db, test_storage
+):
+    test_db.add(_get_model_qpu())
+    Session.commit(test_db)
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    test_storage.put(
+        key=get_device_info_key("SC"), data=json.dumps(_get_device_info_dict()).encode()
+    )
+
+    with patch.object(
+        test_db,
+        "commit",
+        side_effect=IntegrityError("insert", {}, RuntimeError("duplicate")),
+    ):
+        actual = update_device_calibration(
+            "SC", DeviceInfoUpdate(calibrated_at=calibrated_at), test_db, test_storage
+        )
+
+    assert isinstance(actual, ConflictErrorResponse)
+    assert actual.status_code == 409
+    assert test_db.query(DeviceInfoHistory).count() == 0
+
+
+def test_update_device_calibration_recovers_after_commit_failure(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    Session.commit(test_db)
+    calibrated_at = datetime(2025, 4, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    first_device_info = json.dumps(_get_device_info_dict()).encode()
+    changed_device_info = json.dumps(
+        {"device_id": "SC", "qubits": [{"id": 0}], "couplings": []}
+    ).encode()
+    device_info_key = get_device_info_key("SC")
+    test_storage.put(key=device_info_key, data=first_device_info)
+    request = DeviceInfoUpdate(calibrated_at=calibrated_at)
+    real_commit = test_db.commit
+    commit_attempts = 0
+
+    def fail_once_then_commit():
+        nonlocal commit_attempts
+        commit_attempts += 1
+        if commit_attempts == 1:
+            raise RuntimeError("commit failed")
+        real_commit()
+
+    with patch.object(test_db, "commit", side_effect=fail_once_then_commit):
+        first_result = update_device_calibration("SC", request, test_db, test_storage)
+        assert isinstance(first_result, InternalServerErrorResponse)
+        assert test_db.query(DeviceInfoHistory).count() == 0
+
+        test_storage.put(key=device_info_key, data=changed_device_info)
+        retry_result = update_device_calibration("SC", request, test_db, test_storage)
+
+    history = test_db.query(DeviceInfoHistory).one()
+    assert retry_result == DeviceDataUpdateResponse(message="Device's data updated")
+    assert history.n_qubits == 2
+    assert history.n_couplings == 1
+    assert (
+        test_storage.get(key=get_device_info_history_key(history.history_id))
+        == first_device_info
+    )
 
 
 def test_update_device_calibration_requires_device_info(test_db, test_storage):
@@ -210,6 +459,63 @@ def test_update_device_calibration_requires_device_info(test_db, test_storage):
     assert isinstance(actual, BadRequestResponse)
     assert actual.status_code == 400
     assert json.loads(actual.body) == {"message": "device_info is required"}
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"[]", "device_info must be a JSON object"),
+        (b"null", "device_info must be a JSON object"),
+        (
+            b'{"qubits": null, "couplings": []}',
+            "device_info.qubits must be an array",
+        ),
+        (
+            b'{"qubits": [], "couplings": {}}',
+            "device_info.couplings must be an array",
+        ),
+    ],
+)
+def test_update_device_calibration_rejects_invalid_json_shape(
+    test_db, test_storage, payload, message
+):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    test_storage.put(key=get_device_info_key("SC"), data=payload)
+
+    actual = update_device_calibration(
+        "SC",
+        DeviceInfoUpdate(calibrated_at=datetime.now(timezone.utc)),
+        test_db,
+        test_storage,
+    )
+
+    assert isinstance(actual, BadRequestResponse)
+    assert json.loads(actual.body) == {"message": message}
+    assert test_db.query(DeviceInfoHistory).count() == 0
+
+
+def test_update_device_calibration_rejects_multiple_zip_entries(test_db, test_storage):
+    test_db.add(_get_model_qpu())
+    test_db.commit()
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("device_info.json", json.dumps(_get_device_info_dict()))
+        archive.writestr("unexpected.json", "{}")
+    test_storage.put(key=get_device_info_key("SC"), data=buffer.getvalue())
+
+    actual = update_device_calibration(
+        "SC",
+        DeviceInfoUpdate(calibrated_at=datetime.now(timezone.utc)),
+        test_db,
+        test_storage,
+    )
+
+    assert isinstance(actual, BadRequestResponse)
+    assert json.loads(actual.body) == {
+        "message": "device_info.zip must contain exactly one file"
+    }
+    assert test_db.query(DeviceInfoHistory).count() == 0
 
 
 def test_update_device_info_timezone(test_db, test_storage):
