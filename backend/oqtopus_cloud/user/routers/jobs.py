@@ -171,11 +171,6 @@ def submit_job(
                 message=f"{job_id} job is not in valid status for submission (valid status for submission: 'registered')"
             )
 
-        # name is optional
-        job.name = validate_name(request)
-        # description is optional
-        job.description = validate_description(request)
-
         device = db.get(Device, request.device_id)  # type: ignore
         if device is None:
             return BadRequestResponse(message="device not found")
@@ -188,22 +183,37 @@ def submit_job(
             return ForbiddenErrorResponse(
                 message=f"cannot create job for device={request.device_id}"
             )
-        job.device_id = request.device_id
-
-        job.transpiler_info = json.dumps(request.transpiler_info or {})
-        job.simulator_info = json.dumps(request.simulator_info or {})
-        job.mitigation_info = json.dumps(request.mitigation_info or {})
-        job.job_type = JobType(request.job_type)
-        job.shots = request.shots
-        job.status = JobStatus.submitted
-        job.submitted_at = datetime.now(utc)
-        job.updated_at = job.submitted_at
-
         if not storage.does_exist(key=f"{job_id}/{S3_JOB_INFO_INPUT_FILE}"):
             return BadRequestResponse(
                 f"job information input for {job_id} job not found"
             )
 
+        submitted_at = datetime.now(utc)
+        updated = (
+            db.query(JobModel)
+            .filter(JobModel.id == job_id, JobModel.owner == owner, JobModel.status == "registered")
+            .update(
+                {
+                    JobModel.name: validate_name(request),
+                    JobModel.description: validate_description(request),
+                    JobModel.device_id: request.device_id,
+                    JobModel.transpiler_info: json.dumps(request.transpiler_info or {}),
+                    JobModel.simulator_info: json.dumps(request.simulator_info or {}),
+                    JobModel.mitigation_info: json.dumps(request.mitigation_info or {}),
+                    JobModel.job_type: JobType(request.job_type),
+                    JobModel.shots: request.shots,
+                    JobModel.status: JobStatus.submitted,
+                    JobModel.submitted_at: submitted_at,
+                    JobModel.updated_at: submitted_at,
+                },
+                synchronize_session=False,
+            )
+        )
+        if not updated:
+            db.rollback()
+            return BadRequestResponse(
+                message=f"{job_id} job is not in valid status for submission (valid status for submission: 'registered')"
+            )
         db.commit()
         return SuccessResponse(message="job submitted")
 
@@ -629,33 +639,39 @@ def cancel_job(
         owner = event.state.user_id
         logger.info("invoked!", extra={"owner": owner})
 
-        job = (
-            db.query(JobModel)
-            .filter(JobModel.id == job_id, JobModel.owner == owner)
-            .first()
-        )
-        if job is None:
-            return NotFoundErrorResponse(message="job not found with the given id")
-
-        if job.status not in [
-            "registered",
-            "ready",
-            "submitted",
-            "running",
-            "cancelled",
-        ]:
-            return BadRequestResponse(
-                message=f"{job_id} job is not in valid status for cancellation (valid statuses for cancellation: 'registered', 'ready', 'submitted' and 'running')"
+        while True:
+            job = (
+                db.query(JobModel)
+                .filter(JobModel.id == job_id, JobModel.owner == owner)
+                .first()
             )
+            if job is None:
+                return NotFoundErrorResponse(message="job not found with the given id")
 
-        if job.status in ["registered", "submitted", "ready", "running"]:
-            logger.info(
-                "job is in registered, submitted or ready or running state, so it will be marked as cancelled"
+            if job.status in ["cancelling", "cancelled"]:
+                return SuccessResponse(message="cancel request accepted")
+            if job.status == "running":
+                next_status = JobStatus.cancelling
+            elif job.status in ["registered", "submitted", "ready"]:
+                next_status = JobStatus.cancelled
+            else:
+                return BadRequestResponse(
+                    message=f"{job_id} job is not in valid status for cancellation (valid statuses for cancellation: 'registered', 'ready', 'submitted', 'running', 'cancelling' and 'cancelled')"
+                )
+
+            updated = (
+                db.query(JobModel)
+                .filter(
+                    JobModel.id == job_id,
+                    JobModel.owner == owner,
+                    JobModel.status == job.status,
+                )
+                .update({JobModel.status: next_status}, synchronize_session=False)
             )
-            job.status = JobStatus.cancelled
-            db.commit()
-
-        return SuccessResponse(message="cancel request accepted")
+            if updated:
+                db.commit()
+                return SuccessResponse(message="cancel request accepted")
+            db.rollback()
 
     except Exception as e:
         tracer.put_annotation("error", str(e))
