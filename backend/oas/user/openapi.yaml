@@ -117,7 +117,7 @@ paths:
             example: job_id,status,name
         - name: start_time
           in: query
-          description: Allows to filter the list of jobs to fetch by submission time. If specified only jobs with submission time (submitted_at property) >= start_time are returned.
+          description: Allows to filter the list of jobs to fetch by submission time. If specified only jobs with submission time (submitted_at property) >= start_time are returned. A date or date-time without a UTC offset is treated as UTC.
           required: false
           schema:
             type: string
@@ -125,7 +125,7 @@ paths:
             example: '2022-10-19T11:45:34Z'
         - name: end_time
           in: query
-          description: Allows to filter the list of jobs to fetch by to submission time. If specified only jobs with submission time (submitted_at property) <= end_time are returned.
+          description: Allows to filter the list of jobs to fetch by to submission time. If specified only jobs with submission time (submitted_at property) <= end_time are returned. A date or date-time without a UTC offset is treated as UTC.
           required: false
           schema:
             type: string
@@ -149,7 +149,7 @@ paths:
           in: query
           description: |-
             Set jobs list page number to fetch.
-            If requested page number exceeds number of all pages last page is returned.
+            If the requested page number is within the allowed range but exceeds the total number of pages, the API returns an empty list.
           required: false
           schema:
             type: integer
@@ -163,7 +163,7 @@ paths:
           schema:
             type: integer
             minimum: 1
-            maximum: 65535
+            maximum: 100
             default: 10
         - name: order
           in: query
@@ -184,6 +184,14 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/jobs.Job'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/error.BadRequest'
+              example:
+                message: Bad request malformed input data
         '401':
           description: Unauthorized
           content:
@@ -1260,6 +1268,13 @@ components:
         ready_at: '2022-10-19T11:45:34Z'
         running_at: '2022-10-19T11:45:34Z'
         ended_at: '2022-10-19T11:45:34Z'
+    error.BadRequest:
+      type: object
+      properties:
+        message:
+          type: string
+      required:
+        - message
     jobs.JobInfoUploadPresignedURL:
       description: Presigned URL for uploading file to OCTOPUS cloud.
       type: object
@@ -1297,13 +1312,6 @@ components:
       required:
         - job_id
         - presigned_url
-    error.BadRequest:
-      type: object
-      properties:
-        message:
-          type: string
-      required:
-        - message
     jobs.SubmitJobRequest:
       type: object
       properties:

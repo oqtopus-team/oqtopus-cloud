@@ -1,8 +1,10 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
+import pytest
 from oqtopus_cloud.common.models.device import Device
 from oqtopus_cloud.common.models.job import Job as JobModel
 from oqtopus_cloud.common.models.user import User, UserStatus
@@ -548,6 +550,151 @@ def test_get_jobs_invalid_fields(
 
     assert response.status_code == 400
     assert actual == expect
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "page=0",
+        "page=abc",
+        "page=4294967296",
+        "page=99999999999999999999",
+        "size=0",
+        "size=101",
+        "size=abc",
+    ],
+)
+def test_get_jobs_invalid_pagination(
+    test_client,
+    test_db,
+    query,
+):
+    """_summary_
+    GET /jobs with a page or size out of range returns 400, not 500
+    """
+
+    test_db.flush()
+    test_db.add(_get_submitted_model(1))
+    test_db.commit()
+
+    response = test_client.get(f"/jobs?{query}")
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "message": "page must be an integer from 1 to 4294967295 and size an integer from 1 to 100"
+    }
+
+
+def test_get_jobs_max_pagination(
+    test_client,
+    test_db,
+):
+    """_summary_
+    GET /jobs with the largest allowed size, and with the largest allowed page
+    """
+
+    test_db.flush()
+    test_db.add(_get_submitted_model(1))
+    test_db.commit()
+
+    response = test_client.get("/jobs?size=100&fields=job_id")
+
+    assert response.status_code == 200
+    assert response.json() == [{"job_id": "testjob1id"}]
+
+    response = test_client.get("/jobs?page=4294967295&size=100&fields=job_id")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "start_time=not-a-date",
+        "end_time=2024-13-01T00%3A00%3A00Z",
+        "start_time=0001-01-01T00:00:00%2B14:00",
+        "end_time=0001-01-01T00:00:00%2B14:00",
+        "start_time=9999-12-31T23:59:59-14:00",
+        "end_time=9999-12-31T23:59:59-14:00",
+    ],
+)
+def test_get_jobs_invalid_time(
+    test_client,
+    test_db,
+    query,
+):
+    """_summary_
+    GET /jobs with an invalid or out-of-range date-time returns 400, not 500
+    """
+
+    test_db.flush()
+    test_db.add(_get_submitted_model(1))
+    test_db.commit()
+
+    response = test_client.get(f"/jobs?{query}")
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "message": "start_time and end_time must be ISO 8601 date-times within the supported range"
+    }
+
+
+@pytest.fixture
+def server_timezone_tokyo(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    "without_offset, with_z, expect_ids",
+    [
+        (
+            "start_time=2024-03-04T15:00:00",
+            "start_time=2024-03-04T15:00:00Z",
+            ["testjob2id"],
+        ),
+        (
+            "end_time=2024-03-04T15:00:00",
+            "end_time=2024-03-04T15:00:00Z",
+            ["testjob1id"],
+        ),
+        ("start_time=2024-03-05", "start_time=2024-03-05T00:00:00Z", []),
+        (
+            "end_time=2024-03-05",
+            "end_time=2024-03-05T00:00:00Z",
+            ["testjob1id", "testjob2id"],
+        ),
+    ],
+)
+def test_get_jobs_time_without_offset_is_utc(
+    test_client,
+    test_db,
+    server_timezone_tokyo,
+    without_offset,
+    with_z,
+    expect_ids,
+):
+    """_summary_
+    start_time and end_time without an offset mean UTC, whatever the server's time zone
+    """
+
+    test_db.flush()
+    test_db.add(_get_submitted_model(1))
+    # 2024-03-04T20:00:00Z is already 2024-03-05 in Asia/Tokyo
+    late_job = _get_submitted_model(2)
+    late_job.submitted_at = datetime(2024, 3, 4, 20, 0, 0, tzinfo=timezone.utc)
+    test_db.add(late_job)
+    test_db.commit()
+
+    for query in (without_offset, with_z):
+        response = test_client.get(f"/jobs?{query}&fields=job_id&order=ASC")
+
+        assert response.status_code == 200
+        assert [job["job_id"] for job in response.json()] == expect_ids
 
 
 def test_get_jobs_filtering_start_time(
