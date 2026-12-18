@@ -78,9 +78,13 @@ DB にはジョブ ID と `.zip` suffix を除いた正規化済みオブジェ�
 | `running` | `succeeded` | Provider API `PATCH /jobs/{job_id}/status` |
 | `running` | `failed` | Provider API `PATCH /jobs/{job_id}/status` |
 | `running` | `cancelled` | Provider API `PATCH /jobs/{job_id}/status` |
-| `registered`, `submitted`, `ready`, `running` | `cancelled` | User API `POST /jobs/{job_id}/cancel` |
+| `registered`, `submitted`, `ready` | `cancelled` | User API `POST /jobs/{job_id}/cancel` |
+| `running` | `cancelling` | User API `POST /jobs/{job_id}/cancel` |
+| `cancelling` | `succeeded`, `failed`, `cancelled` | Provider API `PATCH /jobs/{job_id}/status` |
+| `cancelled` | `succeeded` | Provider API `PATCH /jobs/{job_id}/status`、保持済みの結果が必要 |
 
 `ready -> failed` は、Provider 側の前処理で失敗したジョブを `running` にする前に報告できるようサポートされています。
+`cancelled -> succeeded` には、同じステータス更新の `output_files` に保持済みの `<job_id>/result.zip` を含める必要があり、そのオブジェクトがストレージ上に存在しなければなりません。`cancelling` または `cancelled` のジョブに対するキャンセルの再要求は、ステータスを変更せずに受け付けます。
 
 ## ジョブ入出力スキーマ
 

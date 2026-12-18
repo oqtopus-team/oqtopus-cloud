@@ -7,15 +7,16 @@ stateDiagram-v2
 
     submitted --> ready : job readying
     ready --> running : execution started
-    
-    state join_state <<join>>
-    running --> join_state
-    
-    state join_state <<fork>>
-    join_state --> succeeded :execution succeeded
-    join_state --> failed :execution failed
-    join_state --> cancelled :cancel requested
-    
+    running --> cancelling :cancel requested
+    running --> succeeded :execution succeeded
+    running --> failed :execution failed
+    running --> cancelled :execution cancelled
+    ready --> failed :preprocessing failed
+    cancelling --> succeeded :execution succeeded
+    cancelling --> failed :execution failed
+    cancelling --> cancelled :execution cancelled
+    cancelled --> succeeded :retained result recovered
+
     succeeded --> [*] :deleted
     failed --> [*] :deleted
     registered --> cancelled :cancel requested
@@ -23,3 +24,5 @@ stateDiagram-v2
     ready --> cancelled :cancel requested
     cancelled --> [*] :deleted
 ```
+
+`cancelled` から `succeeded` への遷移には、同じ Provider のステータス更新の `output_files` に、ストレージ上に存在する保持済みの `{job_id}/result.zip` を含める必要があります。
